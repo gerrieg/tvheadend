@@ -22,6 +22,7 @@
 #include "access.h"
 #include "api.h"
 #include "epg.h"
+#include "htsmsg_json.h"
 #include "imagecache.h"
 #include "dvr/dvr.h"
 #include "lang_codes.h"
@@ -100,6 +101,11 @@ api_epg_entry ( epg_broadcast_t *eb, const char *lang, const access_t *perm, con
 
   /* EPG IDs */
   htsmsg_add_u32(m, "eventId", eb->id);
+
+  if (eb->dvb_eid)
+    htsmsg_add_u32(m, "dvbEid", eb->dvb_eid);
+  if (eb->metadata_locked)
+    htsmsg_add_u32(m, "metadataLocked", 1);
 
   if(eb->xmltv_eid)  //This is the optional external reference provided by XMLTV.
   {
@@ -372,6 +378,24 @@ api_epg_grid
   const char* mode;
 
   memset(&eq, 0, sizeof(eq));
+
+  if ((f = htsmsg_field_find(args, "metadataLocked"))) {
+    if (f->hmf_type == HMF_STR) {
+      str = htsmsg_field_get_str(f);
+      if (!strcmp(str, "0"))
+        eq.metadata_locked = EPG_MLOCK_UNLOCKED;
+      else if (!strcmp(str, "1"))
+        eq.metadata_locked = EPG_MLOCK_LOCKED;
+      else if (!strempty(str))
+        return EINVAL;
+    } else if (f->hmf_type == HMF_BOOL) {
+      eq.metadata_locked = f->hmf_bool ? EPG_MLOCK_LOCKED : EPG_MLOCK_UNLOCKED;
+    } else if (f->hmf_type == HMF_S64 && (f->hmf_s64 == 0 || f->hmf_s64 == 1)) {
+      eq.metadata_locked = f->hmf_s64 ? EPG_MLOCK_LOCKED : EPG_MLOCK_UNLOCKED;
+    } else {
+      return EINVAL;
+    }
+  }
 
   lang = access_get_lang(perm, htsmsg_get_str(args, "lang"));
   if (lang)
@@ -771,6 +795,393 @@ api_epg_load
 }
 
 static int
+api_epg_enrich_get_int_range
+  ( htsmsg_t *m, const char *name, int64_t min, int64_t max, int64_t *out )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, name);
+  int64_t v = 0;
+
+  if (!f)
+    return 0;
+  if (f->hmf_type != HMF_S64 || htsmsg_field_get_s64(f, &v))
+    return -1;
+  if (v < min || v > max)
+    return -1;
+  if (out)
+    *out = v;
+  return 1;
+}
+
+static int
+api_epg_enrich_get_bool
+  ( htsmsg_t *m, const char *name, int *out )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, name);
+
+  if (!f)
+    return 0;
+  if (f->hmf_type != HMF_BOOL)
+    return -1;
+  if (out)
+    *out = f->hmf_bool ? 1 : 0;
+  return 1;
+}
+
+static int
+api_epg_enrich_check_str ( htsmsg_t *m, const char *name )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, name);
+  if (!f)
+    return 0;
+  return f->hmf_type == HMF_STR ? 0 : -1;
+}
+
+static int
+api_epg_enrich_check_str_list ( htsmsg_t *m, const char *name )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, name);
+  htsmsg_t *l;
+
+  if (!f)
+    return 0;
+  if (f->hmf_type != HMF_LIST || !(l = htsmsg_field_get_list(f)))
+    return -1;
+  HTSMSG_FOREACH(f, l) {
+    if (f->hmf_type != HMF_STR)
+      return -1;
+  }
+  return 0;
+}
+
+static int
+api_epg_enrich_check_u8_list ( htsmsg_t *m, const char *name )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, name);
+  htsmsg_t *l;
+  int64_t v = 0;
+
+  if (!f)
+    return 0;
+  if (f->hmf_type != HMF_LIST || !(l = htsmsg_field_get_list(f)))
+    return -1;
+  HTSMSG_FOREACH(f, l) {
+    if (f->hmf_type != HMF_S64 || htsmsg_field_get_s64(f, &v) ||
+        v < 0 || v > UINT8_MAX)
+      return -1;
+  }
+  return 0;
+}
+
+static int
+api_epg_enrich_check_credits ( htsmsg_t *m )
+{
+  htsmsg_field_t *f = htsmsg_field_find(m, "credits");
+  htsmsg_t *c;
+
+  if (!f)
+    return 0;
+  if (f->hmf_type != HMF_MAP || !(c = htsmsg_field_get_map(f)))
+    return -1;
+  HTSMSG_FOREACH(f, c) {
+    if (strempty(htsmsg_field_name(f)) || f->hmf_type != HMF_STR)
+      return -1;
+  }
+  return 0;
+}
+
+static int
+api_epg_enrich_validate ( htsmsg_t *events )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *ev;
+  int t;
+
+  HTSMSG_FOREACH(f, events) {
+    if (f->hmf_type != HMF_MAP || !(ev = htsmsg_field_get_map(f)))
+      return -1;
+    if (api_epg_enrich_get_int_range(ev, "eventId", 0, UINT32_MAX, NULL) != 1)
+      return -1;
+
+    if (api_epg_enrich_check_str(ev, "lang") ||
+        api_epg_enrich_check_str(ev, "title") ||
+        api_epg_enrich_check_str(ev, "subtitle") ||
+        api_epg_enrich_check_str(ev, "summary") ||
+        api_epg_enrich_check_str(ev, "description") ||
+        api_epg_enrich_check_str(ev, "image") ||
+        api_epg_enrich_check_str(ev, "episodeOnscreen"))
+      return -1;
+
+    for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++) {
+      if (api_epg_enrich_check_str(ev, epg_image_types[t].api))
+        return -1;
+    }
+
+    if (api_epg_enrich_get_int_range(ev, "seasonNumber", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "seasonCount", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "episodeNumber", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "episodeCount", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "partNumber", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "partCount", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "copyright_year", 0, UINT16_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "starRating", 0, UINT8_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "ageRating", 0, UINT8_MAX, NULL) < 0 ||
+        api_epg_enrich_get_int_range(ev, "first_aired", 0, INT64_MAX, NULL) < 0)
+      return -1;
+
+    if (api_epg_enrich_get_bool(ev, "new", NULL) < 0 ||
+        api_epg_enrich_get_bool(ev, "repeat", NULL) < 0 ||
+        api_epg_enrich_get_bool(ev, "lock", NULL) < 0)
+      return -1;
+
+    if (api_epg_enrich_check_str_list(ev, "category") ||
+        api_epg_enrich_check_str_list(ev, "keyword") ||
+        api_epg_enrich_check_u8_list(ev, "genre") ||
+        api_epg_enrich_check_credits(ev))
+      return -1;
+  }
+  return 0;
+}
+
+static int
+api_epg_enrich_lang_str
+  ( epg_broadcast_t *ebc, const lang_str_t *existing,
+    const char *val, const char *lang,
+    int (*setter)(epg_broadcast_t *, const lang_str_t *, epg_changes_t *),
+    epg_changes_t *changes )
+{
+  lang_str_t *ls;
+  int save = 0;
+
+  if (strempty(val))
+    return setter(ebc, NULL, changes);
+
+  ls = existing ? lang_str_copy(existing) : lang_str_create();
+  if (lang_str_add(ls, val, lang))
+    save = setter(ebc, ls, changes);
+  lang_str_destroy(ls);
+  return save;
+}
+
+static int
+api_epg_enrich_str_list
+  ( epg_broadcast_t *ebc, htsmsg_t *l,
+    int (*setter)(epg_broadcast_t *, const string_list_t *, epg_changes_t *),
+    epg_changes_t *changes )
+{
+  string_list_t *sl;
+  htsmsg_field_t *f;
+  int save;
+
+  if (htsmsg_is_empty(l))
+    return setter(ebc, NULL, changes);
+
+  sl = string_list_create();
+  HTSMSG_FOREACH(f, l)
+    string_list_insert(sl, htsmsg_field_get_str(f));
+  save = setter(ebc, sl, changes);
+  string_list_destroy(sl);
+  return save;
+}
+
+static void
+api_epg_extract_default_lang
+  ( const access_t *perm, const char *req_lang, char *buf, size_t len )
+{
+  char *raw = access_get_lang((access_t *)perm, req_lang);
+  size_t i = 0;
+
+  if (!strempty(raw)) {
+    while (raw[i] && raw[i] != ',' && raw[i] != ' ' && i + 1 < len) {
+      buf[i] = raw[i];
+      i++;
+    }
+    buf[i] = '\0';
+  }
+  if (i == 0)
+    strlcpy(buf, "und", len);
+  free(raw);
+}
+
+static int
+api_epg_enrich
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *events, *parsed = NULL, *ev, *m, *l;
+  htsmsg_field_t *f, *f2;
+  const char *req_lang = NULL, *ev_lang, *str;
+  char default_lang[4];
+  uint32_t updated = 0, unchanged = 0, not_found = 0;
+  int save = 0, t;
+
+  if ((f = htsmsg_field_find(args, "lang"))) {
+    if (f->hmf_type != HMF_STR)
+      return EINVAL;
+    req_lang = htsmsg_field_get_str(f);
+  }
+
+  events = htsmsg_get_list(args, "events");
+  if (!events) {
+    str = htsmsg_get_str(args, "events");
+    if (!str)
+      return EINVAL;
+    parsed = htsmsg_json_deserialize(str);
+    if (!parsed || !parsed->hm_islist) {
+      htsmsg_destroy(parsed);
+      return EINVAL;
+    }
+    events = parsed;
+  }
+
+  if (api_epg_enrich_validate(events)) {
+    htsmsg_destroy(parsed);
+    return EINVAL;
+  }
+
+  tvh_mutex_lock(&global_lock);
+  api_epg_extract_default_lang(perm, req_lang, default_lang, sizeof(default_lang));
+
+  HTSMSG_FOREACH(f, events) {
+    epg_broadcast_t *ebc;
+    epg_changes_t changes = 0, ep_mask = 0;
+    epg_episode_num_t epnum;
+    int64_t v = 0;
+    int ev_save = 0, bval = 0, lock = 1;
+
+    ev = htsmsg_field_get_map(f);
+    (void)api_epg_enrich_get_int_range(ev, "eventId", 0, UINT32_MAX, &v);
+    ebc = epg_broadcast_find_by_id((uint32_t)v);
+    if (!ebc) {
+      not_found++;
+      continue;
+    }
+
+    str = htsmsg_get_str(ev, "lang");
+    ev_lang = !strempty(str) ? str : default_lang;
+
+    if ((f2 = htsmsg_field_find(ev, "title")))
+      ev_save |= api_epg_enrich_lang_str(ebc, ebc->title,
+                                         htsmsg_field_get_str(f2), ev_lang,
+                                         epg_broadcast_set_title, &changes);
+    if ((f2 = htsmsg_field_find(ev, "subtitle")))
+      ev_save |= api_epg_enrich_lang_str(ebc, ebc->subtitle,
+                                         htsmsg_field_get_str(f2), ev_lang,
+                                         epg_broadcast_set_subtitle, &changes);
+    if ((f2 = htsmsg_field_find(ev, "summary")))
+      ev_save |= api_epg_enrich_lang_str(ebc, ebc->summary,
+                                         htsmsg_field_get_str(f2), ev_lang,
+                                         epg_broadcast_set_summary, &changes);
+    if ((f2 = htsmsg_field_find(ev, "description")))
+      ev_save |= api_epg_enrich_lang_str(ebc, ebc->description,
+                                         htsmsg_field_get_str(f2), ev_lang,
+                                         epg_broadcast_set_description, &changes);
+
+    if ((f2 = htsmsg_field_find(ev, "image"))) {
+      str = htsmsg_field_get_str(f2);
+      ev_save |= epg_broadcast_set_image(ebc, strempty(str) ? NULL : str, &changes);
+    }
+    for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++) {
+      if ((f2 = htsmsg_field_find(ev, epg_image_types[t].api))) {
+        str = htsmsg_field_get_str(f2);
+        ev_save |= epg_broadcast_set_typed_image(ebc, t,
+                                                 strempty(str) ? NULL : str,
+                                                 &changes);
+      }
+    }
+
+    memset(&epnum, 0, sizeof(epnum));
+    if (api_epg_enrich_get_int_range(ev, "seasonNumber", 0, UINT16_MAX, &v) == 1) {
+      epnum.s_num = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPSER_NUM;
+    }
+    if (api_epg_enrich_get_int_range(ev, "seasonCount", 0, UINT16_MAX, &v) == 1) {
+      epnum.s_cnt = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPSER_CNT;
+    }
+    if (api_epg_enrich_get_int_range(ev, "episodeNumber", 0, UINT16_MAX, &v) == 1) {
+      epnum.e_num = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPNUM_NUM;
+    }
+    if (api_epg_enrich_get_int_range(ev, "episodeCount", 0, UINT16_MAX, &v) == 1) {
+      epnum.e_cnt = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPNUM_CNT;
+    }
+    if (api_epg_enrich_get_int_range(ev, "partNumber", 0, UINT16_MAX, &v) == 1) {
+      epnum.p_num = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPPAR_NUM;
+    }
+    if (api_epg_enrich_get_int_range(ev, "partCount", 0, UINT16_MAX, &v) == 1) {
+      epnum.p_cnt = (uint16_t)v;
+      ep_mask |= EPG_CHANGED_EPPAR_CNT;
+    }
+    if ((f2 = htsmsg_field_find(ev, "episodeOnscreen"))) {
+      epnum.text = (char *)htsmsg_field_get_str(f2);
+      ep_mask |= EPG_CHANGED_EPTEXT;
+    }
+    if (ep_mask)
+      ev_save |= epg_broadcast_set_epnum_mask(ebc, &epnum, ep_mask, &changes);
+
+    if (api_epg_enrich_get_int_range(ev, "starRating", 0, UINT8_MAX, &v) == 1)
+      ev_save |= epg_broadcast_set_star_rating(ebc, (uint8_t)v, &changes);
+    if (api_epg_enrich_get_int_range(ev, "ageRating", 0, UINT8_MAX, &v) == 1)
+      ev_save |= epg_broadcast_set_age_rating(ebc, (uint8_t)v, &changes);
+    if (api_epg_enrich_get_int_range(ev, "first_aired", 0, INT64_MAX, &v) == 1)
+      ev_save |= epg_broadcast_set_first_aired(ebc, (time_t)v, &changes);
+    if (api_epg_enrich_get_int_range(ev, "copyright_year", 0, UINT16_MAX, &v) == 1)
+      ev_save |= epg_broadcast_set_copyright_year(ebc, (uint16_t)v, &changes);
+
+    if (api_epg_enrich_get_bool(ev, "new", &bval) == 1)
+      ev_save |= epg_broadcast_set_is_new(ebc, (uint8_t)bval, &changes);
+    if (api_epg_enrich_get_bool(ev, "repeat", &bval) == 1)
+      ev_save |= epg_broadcast_set_is_repeat(ebc, (uint8_t)bval, &changes);
+
+    if ((l = htsmsg_get_list(ev, "category")))
+      ev_save |= api_epg_enrich_str_list(ebc, l, epg_broadcast_set_category, &changes);
+    if ((l = htsmsg_get_list(ev, "keyword")))
+      ev_save |= api_epg_enrich_str_list(ebc, l, epg_broadcast_set_keyword, &changes);
+
+    if ((m = htsmsg_get_map(ev, "credits")))
+      ev_save |= epg_broadcast_set_credits(ebc, htsmsg_is_empty(m) ? NULL : m, &changes);
+
+    if ((l = htsmsg_get_list(ev, "genre"))) {
+      if (htsmsg_is_empty(l)) {
+        ev_save |= epg_broadcast_set_genre(ebc, NULL, &changes);
+      } else {
+        epg_genre_list_t *egl = tvh_calloc(1, sizeof(*egl));
+        HTSMSG_FOREACH(f2, l) {
+          (void)htsmsg_field_get_s64(f2, &v);
+          epg_genre_list_add_by_eit(egl, (uint8_t)v);
+        }
+        ev_save |= epg_broadcast_set_genre(ebc, egl, &changes);
+        epg_genre_list_destroy(egl);
+      }
+    }
+
+    if (api_epg_enrich_get_bool(ev, "lock", &bval) == 1)
+      lock = bval;
+    ev_save |= epg_broadcast_set_metadata_locked(ebc, (uint8_t)lock);
+
+    if (ev_save) {
+      updated++;
+      save = 1;
+    } else {
+      unchanged++;
+    }
+  }
+
+  if (save)
+    epg_updated();
+  tvh_mutex_unlock(&global_lock);
+  htsmsg_destroy(parsed);
+
+  *resp = htsmsg_create_map();
+  htsmsg_add_u32(*resp, "updated", updated);
+  htsmsg_add_u32(*resp, "unchanged", unchanged);
+  htsmsg_add_u32(*resp, "notFound", not_found);
+
+  return 0;
+}
+
+static int
 api_epg_content_type_list(access_t *perm, void *opaque, const char *op,
                           htsmsg_t *args, htsmsg_t **resp)
 {
@@ -792,6 +1203,7 @@ void api_epg_init ( void )
     { "epg/events/alternative", ACCESS_ANONYMOUS, api_epg_alternative, NULL },
     { "epg/events/related",     ACCESS_ANONYMOUS, api_epg_related, NULL },
     { "epg/events/load",        ACCESS_ANONYMOUS, api_epg_load, NULL },
+    { "epg/events/enrich",      ACCESS_ADMIN,     api_epg_enrich, NULL },
     { "epg/content_type/list",  ACCESS_ANONYMOUS, api_epg_content_type_list, NULL },
 
     { NULL },
