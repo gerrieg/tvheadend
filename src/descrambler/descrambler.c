@@ -703,6 +703,7 @@ descrambler_keys ( th_descrambler_t *td, int type, uint16_t pid,
   const char *ktype;
   uint16_t pid2;
   int j, changed = 0, insert = 0, received = 0;
+  int64_t now;
 
   if (t == NULL || (dr = t->s_descramble) == NULL) {
     descrambler_change_keystate(td, DS_FORBIDDEN, 1);
@@ -786,22 +787,24 @@ cont:
       goto end;
     }
 
+  now = mclk();
   if (even && memcmp(empty, even, tk->key_csa.csa_keylen)) {
-    int defer = !dr->dr_key_const &&
-                tk->key_index == 0x00 &&
-                (tk->key_valid & 0x40) &&
-                memcmp(tk->key_data[0], even, tk->key_csa.csa_keylen) != 0;
+    int active_end = !dr->dr_key_const &&
+                     tk->key_index == 0x00 &&
+                     (tk->key_valid & 0x40) &&
+                     tk->key_start != 0 &&
+                     now >= tk->key_start + (int64_t)tk->key_interval - dr->dr_ecm_key_margin &&
+                     now <= tk->key_start + (int64_t)tk->key_interval + dr->dr_ecm_key_margin;
     received |= 1;
-    if (defer) {
+    if (active_end &&
+        memcmp(tk->key_data[0], even, tk->key_csa.csa_keylen) != 0) {
       memcpy(tk->key_pending_data[0], even, tk->key_csa.csa_keylen);
       tk->key_pid = pid;
       tk->key_pending |= 1;
       tvhtrace(LS_DESCRAMBLER,
                "Deferring even key%s for service \"%s\" (parity still active)",
                pidname, ((mpegts_service_t *)t)->s_dvb_svcname);
-    } else if ((tk->key_pending & 1) &&
-               tk->key_index == 0x00 &&
-               (tk->key_valid & 0x40)) {
+    } else if (active_end && (tk->key_pending & 1)) {
       /* Active even key repeated while a newer even key is pending */
     } else {
       memcpy(tk->key_data[0], even, tk->key_csa.csa_keylen);
@@ -823,21 +826,22 @@ cont:
     even = empty;
   }
   if (odd && memcmp(empty, odd, tk->key_csa.csa_keylen)) {
-    int defer = !dr->dr_key_const &&
-                tk->key_index == 0x40 &&
-                (tk->key_valid & 0x80) &&
-                memcmp(tk->key_data[1], odd, tk->key_csa.csa_keylen) != 0;
+    int active_end = !dr->dr_key_const &&
+                     tk->key_index == 0x40 &&
+                     (tk->key_valid & 0x80) &&
+                     tk->key_start != 0 &&
+                     now >= tk->key_start + (int64_t)tk->key_interval - dr->dr_ecm_key_margin &&
+                     now <= tk->key_start + (int64_t)tk->key_interval + dr->dr_ecm_key_margin;
     received |= 2;
-    if (defer) {
+    if (active_end &&
+        memcmp(tk->key_data[1], odd, tk->key_csa.csa_keylen) != 0) {
       memcpy(tk->key_pending_data[1], odd, tk->key_csa.csa_keylen);
       tk->key_pid = pid;
       tk->key_pending |= 2;
       tvhtrace(LS_DESCRAMBLER,
                "Deferring odd key%s for service \"%s\" (parity still active)",
                pidname, ((mpegts_service_t *)t)->s_dvb_svcname);
-    } else if ((tk->key_pending & 2) &&
-               tk->key_index == 0x40 &&
-               (tk->key_valid & 0x80)) {
+    } else if (active_end && (tk->key_pending & 2)) {
       /* Active odd key repeated while a newer odd key is pending */
     } else {
       memcpy(tk->key_data[1], odd, tk->key_csa.csa_keylen);
