@@ -953,10 +953,8 @@ key_promote_expired( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk,
 {
   uint8_t pending = tk->key_pending & ((ki & 0x40) ? 2 : 1);
   if (pending && tk->key_start != 0 &&
-      now > tk->key_start + (int64_t)tk->key_interval + dr->dr_ecm_key_margin) {
-    tk->key_start = now;
+      now > tk->key_start + (int64_t)tk->key_interval + dr->dr_ecm_key_margin)
     key_promote_pending(dr, tk, pending, t, now);
-  }
 }
 
 static inline void 
