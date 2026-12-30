@@ -936,6 +936,29 @@ descrambler_flush_table_data( service_t *t )
 static void
 key_flush( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t changed, service_t *t );
 
+static inline void
+key_promote_pending( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk,
+                     uint8_t pending, service_t *t, int64_t now )
+{
+  int p = (pending & 1) ? 0 : 1;
+  memcpy(tk->key_data[p], tk->key_pending_data[p], tk->key_csa.csa_keylen);
+  tk->key_pending &= ~pending;
+  tk->key_timestamp[p] = now;
+  key_flush(dr, tk, pending, t);
+}
+
+static inline void
+key_promote_expired( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk,
+                     uint8_t ki, service_t *t, int64_t now )
+{
+  uint8_t pending = tk->key_pending & ((ki & 0x40) ? 2 : 1);
+  if (pending && tk->key_start != 0 &&
+      now > tk->key_start + (int64_t)tk->key_interval + dr->dr_ecm_key_margin) {
+    tk->key_start = now;
+    key_promote_pending(dr, tk, pending, t, now);
+  }
+}
+
 static inline void 
 key_update( service_t *t, th_descrambler_key_t *tk, uint8_t key, int64_t timestamp )
 {
@@ -943,13 +966,8 @@ key_update( service_t *t, th_descrambler_key_t *tk, uint8_t key, int64_t timesta
   /* set the even (0) or odd (0x40) key index */
   tk->key_index = key & 0x40;
   pending = tk->key_pending & (tk->key_index ? 1 : 2);
-  if (pending) {
-    int p = (pending & 1) ? 0 : 1;
-    memcpy(tk->key_data[p], tk->key_pending_data[p], tk->key_csa.csa_keylen);
-    tk->key_pending &= ~pending;
-    tk->key_timestamp[p] = mclk();
-    key_flush(t->s_descramble, tk, pending, t);
-  }
+  if (pending)
+    key_promote_pending(t->s_descramble, tk, pending, t, mclk());
   if (tk->key_start) {
     /* don't change key interval for fast rolling keys */
     if (tk->key_initial_interval > 2000000) {
@@ -1205,6 +1223,8 @@ descrambler_descramble ( service_t *t,
         if ((ki & 0x80) != 0x00) {
           if (key_valid(tk, ki) == 0)
             goto queue;
+          if (tk->key_pending)
+            key_promote_expired(dr, tk, ki, t, dd->dd_timestamp);
           if (key_changed(dr, tk, ki, dd->dd_timestamp)) {
             r = descrambler_data_analyze(dr, dd, ki);
             if (r == 0) {
@@ -1264,6 +1284,8 @@ dd_destroy:
                    (ki & 0x40) ? "odd" : "even", extractpid(tsb));
         goto next;
       }
+      if (tk->key_pending)
+        key_promote_expired(dr, tk, ki, t, mclk());
       if (key_changed(dr, tk, ki, mclk())) {
         /* postpone the key change */
         descrambler_data_append(dr, tsb, len);
