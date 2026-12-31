@@ -446,7 +446,7 @@ test_check_metadata_lock_helper ( epggrab_module_t *mod )
   CHECK(ebc->metadata_locked == 0);
   CHECK(save == 0);
 
-  epg_broadcast_set_metadata_locked(ebc, 1);
+  CHECK(epg_broadcast_set_metadata_locked(ebc, 1) == 1);
   CHECK(epg_broadcast_check_metadata_lock(ebc, 1001, &save) == 1);
   CHECK(ebc->metadata_locked == 1);
 

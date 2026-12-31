@@ -22,7 +22,6 @@
 #include "access.h"
 #include "api.h"
 #include "epg.h"
-#include "htsmsg_json.h"
 #include "imagecache.h"
 #include "dvr/dvr.h"
 #include "lang_codes.h"
@@ -795,36 +794,25 @@ api_epg_load
 }
 
 static int
-api_epg_enrich_get_int_range
-  ( htsmsg_t *m, const char *name, int64_t min, int64_t max, int64_t *out )
+api_epg_enrich_check_int_range
+  ( htsmsg_t *m, const char *name, int64_t min, int64_t max )
 {
   htsmsg_field_t *f = htsmsg_field_find(m, name);
-  int64_t v = 0;
 
   if (!f)
     return 0;
-  if (f->hmf_type != HMF_S64 || htsmsg_field_get_s64(f, &v))
+  if (f->hmf_type != HMF_S64 || f->hmf_s64 < min || f->hmf_s64 > max)
     return -1;
-  if (v < min || v > max)
-    return -1;
-  if (out)
-    *out = v;
   return 1;
 }
 
 static int
-api_epg_enrich_get_bool
-  ( htsmsg_t *m, const char *name, int *out )
+api_epg_enrich_check_bool ( htsmsg_t *m, const char *name )
 {
   htsmsg_field_t *f = htsmsg_field_find(m, name);
-
   if (!f)
     return 0;
-  if (f->hmf_type != HMF_BOOL)
-    return -1;
-  if (out)
-    *out = f->hmf_bool ? 1 : 0;
-  return 1;
+  return f->hmf_type == HMF_BOOL ? 0 : -1;
 }
 
 static int
@@ -854,52 +842,16 @@ api_epg_enrich_check_str_list ( htsmsg_t *m, const char *name )
 }
 
 static int
-api_epg_enrich_check_u8_list ( htsmsg_t *m, const char *name )
-{
-  htsmsg_field_t *f = htsmsg_field_find(m, name);
-  htsmsg_t *l;
-  int64_t v = 0;
-
-  if (!f)
-    return 0;
-  if (f->hmf_type != HMF_LIST || !(l = htsmsg_field_get_list(f)))
-    return -1;
-  HTSMSG_FOREACH(f, l) {
-    if (f->hmf_type != HMF_S64 || htsmsg_field_get_s64(f, &v) ||
-        v < 0 || v > UINT8_MAX)
-      return -1;
-  }
-  return 0;
-}
-
-static int
-api_epg_enrich_check_credits ( htsmsg_t *m )
-{
-  htsmsg_field_t *f = htsmsg_field_find(m, "credits");
-  htsmsg_t *c;
-
-  if (!f)
-    return 0;
-  if (f->hmf_type != HMF_MAP || !(c = htsmsg_field_get_map(f)))
-    return -1;
-  HTSMSG_FOREACH(f, c) {
-    if (strempty(htsmsg_field_name(f)) || f->hmf_type != HMF_STR)
-      return -1;
-  }
-  return 0;
-}
-
-static int
 api_epg_enrich_validate ( htsmsg_t *events )
 {
-  htsmsg_field_t *f;
-  htsmsg_t *ev;
+  htsmsg_field_t *f, *f2;
+  htsmsg_t *ev, *sub;
   int t;
 
   HTSMSG_FOREACH(f, events) {
     if (f->hmf_type != HMF_MAP || !(ev = htsmsg_field_get_map(f)))
       return -1;
-    if (api_epg_enrich_get_int_range(ev, "eventId", 0, UINT32_MAX, NULL) != 1)
+    if (api_epg_enrich_check_int_range(ev, "eventId", 0, UINT32_MAX) != 1)
       return -1;
 
     if (api_epg_enrich_check_str(ev, "lang") ||
@@ -916,28 +868,44 @@ api_epg_enrich_validate ( htsmsg_t *events )
         return -1;
     }
 
-    if (api_epg_enrich_get_int_range(ev, "seasonNumber", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "seasonCount", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "episodeNumber", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "episodeCount", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "partNumber", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "partCount", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "copyright_year", 0, UINT16_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "starRating", 0, UINT8_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "ageRating", 0, UINT8_MAX, NULL) < 0 ||
-        api_epg_enrich_get_int_range(ev, "first_aired", 0, INT64_MAX, NULL) < 0)
+    if (api_epg_enrich_check_int_range(ev, "seasonNumber", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "seasonCount", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "episodeNumber", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "episodeCount", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "partNumber", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "partCount", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "copyright_year", 0, UINT16_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "starRating", 0, UINT8_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "ageRating", 0, UINT8_MAX) < 0 ||
+        api_epg_enrich_check_int_range(ev, "first_aired", 0, INT64_MAX) < 0)
       return -1;
 
-    if (api_epg_enrich_get_bool(ev, "new", NULL) < 0 ||
-        api_epg_enrich_get_bool(ev, "repeat", NULL) < 0 ||
-        api_epg_enrich_get_bool(ev, "lock", NULL) < 0)
+    if (api_epg_enrich_check_bool(ev, "new") ||
+        api_epg_enrich_check_bool(ev, "repeat") ||
+        api_epg_enrich_check_bool(ev, "lock"))
       return -1;
 
     if (api_epg_enrich_check_str_list(ev, "category") ||
-        api_epg_enrich_check_str_list(ev, "keyword") ||
-        api_epg_enrich_check_u8_list(ev, "genre") ||
-        api_epg_enrich_check_credits(ev))
+        api_epg_enrich_check_str_list(ev, "keyword"))
       return -1;
+
+    if ((f2 = htsmsg_field_find(ev, "genre"))) {
+      if (f2->hmf_type != HMF_LIST || !(sub = htsmsg_field_get_list(f2)))
+        return -1;
+      HTSMSG_FOREACH(f2, sub) {
+        if (f2->hmf_type != HMF_S64 || f2->hmf_s64 < 0 || f2->hmf_s64 > UINT8_MAX)
+          return -1;
+      }
+    }
+
+    if ((f2 = htsmsg_field_find(ev, "credits"))) {
+      if (f2->hmf_type != HMF_MAP || !(sub = htsmsg_field_get_map(f2)))
+        return -1;
+      HTSMSG_FOREACH(f2, sub) {
+        if (strempty(htsmsg_field_name(f2)) || f2->hmf_type != HMF_STR)
+          return -1;
+      }
+    }
   }
   return 0;
 }
@@ -983,34 +951,17 @@ api_epg_enrich_str_list
   return save;
 }
 
-static void
-api_epg_extract_default_lang
-  ( const access_t *perm, const char *req_lang, char *buf, size_t len )
-{
-  char *raw = access_get_lang((access_t *)perm, req_lang);
-  size_t i = 0;
-
-  if (!strempty(raw)) {
-    while (raw[i] && raw[i] != ',' && raw[i] != ' ' && i + 1 < len) {
-      buf[i] = raw[i];
-      i++;
-    }
-    buf[i] = '\0';
-  }
-  if (i == 0)
-    strlcpy(buf, "und", len);
-  free(raw);
-}
+#define API_EPG_ENRICH_CHUNK 64
 
 static int
 api_epg_enrich
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
-  htsmsg_t *events, *parsed = NULL, *ev, *m, *l;
+  htsmsg_t *events, *ev, *m, *l;
   htsmsg_field_t *f, *f2;
   const char *req_lang = NULL, *ev_lang, *str;
   char default_lang[4];
-  uint32_t updated = 0, unchanged = 0, not_found = 0;
+  uint32_t updated = 0, unchanged = 0, not_found = 0, batch = 0;
   int save = 0, t;
 
   if ((f = htsmsg_field_find(args, "lang"))) {
@@ -1021,26 +972,30 @@ api_epg_enrich
       req_lang = str;
   }
 
-  events = htsmsg_get_list(args, "events");
-  if (!events) {
-    str = htsmsg_get_str(args, "events");
-    if (!str)
-      return EINVAL;
-    parsed = htsmsg_json_deserialize(str);
-    if (!parsed || !parsed->hm_islist) {
-      htsmsg_destroy(parsed);
-      return EINVAL;
-    }
-    events = parsed;
-  }
-
-  if (api_epg_enrich_validate(events)) {
-    htsmsg_destroy(parsed);
+  if (!(events = htsmsg_get_list(args, "events")))
     return EINVAL;
+
+  if (api_epg_enrich_validate(events))
+    return EINVAL;
+
+  {
+    char *raw = access_get_lang(perm, req_lang);
+    size_t i = 0;
+
+    if (!strempty(raw)) {
+      while (raw[i] && raw[i] != ',' && raw[i] != ' ' &&
+             i + 1 < sizeof(default_lang)) {
+        default_lang[i] = raw[i];
+        i++;
+      }
+      default_lang[i] = '\0';
+    }
+    if (i == 0)
+      strlcpy(default_lang, "und", sizeof(default_lang));
+    free(raw);
   }
 
   tvh_mutex_lock(&global_lock);
-  api_epg_extract_default_lang(perm, req_lang, default_lang, sizeof(default_lang));
 
   HTSMSG_FOREACH(f, events) {
     epg_broadcast_t *ebc;
@@ -1049,8 +1004,19 @@ api_epg_enrich
     int64_t v = 0;
     int ev_save = 0, bval = 0, lock = 1;
 
+    if (batch >= API_EPG_ENRICH_CHUNK) {
+      if (save) {
+        epg_updated();
+        save = 0;
+      }
+      tvh_mutex_unlock(&global_lock);
+      tvh_mutex_lock(&global_lock);
+      batch = 0;
+    }
+    batch++;
+
     ev = htsmsg_field_get_map(f);
-    (void)api_epg_enrich_get_int_range(ev, "eventId", 0, UINT32_MAX, &v);
+    (void)htsmsg_get_s64(ev, "eventId", &v);
     ebc = epg_broadcast_find_by_id((uint32_t)v);
     if (!ebc) {
       not_found++;
@@ -1091,27 +1057,27 @@ api_epg_enrich
     }
 
     memset(&epnum, 0, sizeof(epnum));
-    if (api_epg_enrich_get_int_range(ev, "seasonNumber", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "seasonNumber", &v)) {
       epnum.s_num = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPSER_NUM;
     }
-    if (api_epg_enrich_get_int_range(ev, "seasonCount", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "seasonCount", &v)) {
       epnum.s_cnt = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPSER_CNT;
     }
-    if (api_epg_enrich_get_int_range(ev, "episodeNumber", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "episodeNumber", &v)) {
       epnum.e_num = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPNUM_NUM;
     }
-    if (api_epg_enrich_get_int_range(ev, "episodeCount", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "episodeCount", &v)) {
       epnum.e_cnt = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPNUM_CNT;
     }
-    if (api_epg_enrich_get_int_range(ev, "partNumber", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "partNumber", &v)) {
       epnum.p_num = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPPAR_NUM;
     }
-    if (api_epg_enrich_get_int_range(ev, "partCount", 0, UINT16_MAX, &v) == 1) {
+    if (!htsmsg_get_s64(ev, "partCount", &v)) {
       epnum.p_cnt = (uint16_t)v;
       ep_mask |= EPG_CHANGED_EPPAR_CNT;
     }
@@ -1122,18 +1088,18 @@ api_epg_enrich
     if (ep_mask)
       ev_save |= epg_broadcast_set_epnum_mask(ebc, &epnum, ep_mask, &changes);
 
-    if (api_epg_enrich_get_int_range(ev, "starRating", 0, UINT8_MAX, &v) == 1)
+    if (!htsmsg_get_s64(ev, "starRating", &v))
       ev_save |= epg_broadcast_set_star_rating(ebc, (uint8_t)v, &changes);
-    if (api_epg_enrich_get_int_range(ev, "ageRating", 0, UINT8_MAX, &v) == 1)
+    if (!htsmsg_get_s64(ev, "ageRating", &v))
       ev_save |= epg_broadcast_set_age_rating(ebc, (uint8_t)v, &changes);
-    if (api_epg_enrich_get_int_range(ev, "first_aired", 0, INT64_MAX, &v) == 1)
+    if (!htsmsg_get_s64(ev, "first_aired", &v))
       ev_save |= epg_broadcast_set_first_aired(ebc, (time_t)v, &changes);
-    if (api_epg_enrich_get_int_range(ev, "copyright_year", 0, UINT16_MAX, &v) == 1)
+    if (!htsmsg_get_s64(ev, "copyright_year", &v))
       ev_save |= epg_broadcast_set_copyright_year(ebc, (uint16_t)v, &changes);
 
-    if (api_epg_enrich_get_bool(ev, "new", &bval) == 1)
+    if (!htsmsg_get_bool(ev, "new", &bval))
       ev_save |= epg_broadcast_set_is_new(ebc, (uint8_t)bval, &changes);
-    if (api_epg_enrich_get_bool(ev, "repeat", &bval) == 1)
+    if (!htsmsg_get_bool(ev, "repeat", &bval))
       ev_save |= epg_broadcast_set_is_repeat(ebc, (uint8_t)bval, &changes);
 
     if ((l = htsmsg_get_list(ev, "category")))
@@ -1149,16 +1115,14 @@ api_epg_enrich
         ev_save |= epg_broadcast_set_genre(ebc, NULL, &changes);
       } else {
         epg_genre_list_t *egl = tvh_calloc(1, sizeof(*egl));
-        HTSMSG_FOREACH(f2, l) {
-          (void)htsmsg_field_get_s64(f2, &v);
-          epg_genre_list_add_by_eit(egl, (uint8_t)v);
-        }
+        HTSMSG_FOREACH(f2, l)
+          epg_genre_list_add_by_eit(egl, (uint8_t)f2->hmf_s64);
         ev_save |= epg_broadcast_set_genre(ebc, egl, &changes);
         epg_genre_list_destroy(egl);
       }
     }
 
-    if (api_epg_enrich_get_bool(ev, "lock", &bval) == 1)
+    if (!htsmsg_get_bool(ev, "lock", &bval))
       lock = bval;
     ev_save |= epg_broadcast_set_metadata_locked(ebc, (uint8_t)lock);
 
@@ -1173,7 +1137,6 @@ api_epg_enrich
   if (save)
     epg_updated();
   tvh_mutex_unlock(&global_lock);
-  htsmsg_destroy(parsed);
 
   *resp = htsmsg_create_map();
   htsmsg_add_u32(*resp, "updated", updated);
