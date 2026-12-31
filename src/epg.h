@@ -394,6 +394,8 @@ int epg_broadcast_set_is_repeat
 int epg_broadcast_set_metadata_locked
   ( epg_broadcast_t *b, uint8_t locked )
   __attribute__((warn_unused_result));
+int epg_broadcast_check_metadata_lock
+  ( epg_broadcast_t *b, uint16_t dvb_eid, int *save );
 int epg_broadcast_set_title
   ( epg_broadcast_t *b, const lang_str_t *str, epg_changes_t *changed )
   __attribute__((warn_unused_result));

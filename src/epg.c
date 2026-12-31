@@ -1357,6 +1357,21 @@ int epg_broadcast_set_metadata_locked ( epg_broadcast_t *b, uint8_t locked )
   return _epg_object_set_u8(b, &b->metadata_locked, locked ? 1 : 0, NULL, 0);
 }
 
+int epg_broadcast_check_metadata_lock
+  ( epg_broadcast_t *b, uint16_t dvb_eid, int *save )
+{
+  int changed;
+  if (!b || !b->metadata_locked)
+    return 0;
+  if (b->dvb_eid && b->dvb_eid != dvb_eid) {
+    changed = epg_broadcast_set_metadata_locked(b, 0);
+    if (save)
+      *save |= changed;
+    return 0;
+  }
+  return 1;
+}
+
 int epg_broadcast_set_is_bw
   ( epg_broadcast_t *b, uint8_t bw, epg_changes_t *changed )
 {
@@ -1550,34 +1565,17 @@ int epg_broadcast_set_eppart
 int epg_broadcast_set_epnum
   ( epg_broadcast_t *b, epg_episode_num_t *num, epg_changes_t *changed )
 {
-  int save = 0;
-  static epg_episode_num_t _zero = { 0 };
-  if (!b)
+  epg_changes_t mask = 0;
+  if (!b || !num)
     return 0;
-  if (!num)
-    num = &_zero;
-  if (num->s_num)
-    save |= _epg_object_set_u16(b, &b->epnum.s_num,
-                                num->s_num, changed, EPG_CHANGED_EPSER_NUM);
-  if (num->s_cnt)
-    save |= _epg_object_set_u16(b, &b->epnum.s_cnt,
-                                num->s_cnt, changed, EPG_CHANGED_EPSER_CNT);
-  if (num->e_num)
-    save |= _epg_object_set_u16(b, &b->epnum.e_num,
-                                num->e_num, changed, EPG_CHANGED_EPNUM_NUM);
-  if (num->e_cnt)
-    save |= _epg_object_set_u16(b, &b->epnum.e_cnt,
-                                num->e_cnt, changed, EPG_CHANGED_EPNUM_CNT);
-  if (num->p_num)
-    save |= _epg_object_set_u16(b, &b->epnum.p_num,
-                                num->p_num, changed, EPG_CHANGED_EPPAR_NUM);
-  if (num->p_cnt)
-    save |= _epg_object_set_u16(b, &b->epnum.p_cnt,
-                                num->p_cnt, changed, EPG_CHANGED_EPPAR_CNT);
-  if (num->text)
-    save |= _epg_object_set_str(b, &b->epnum.text,
-                                num->text, changed, EPG_CHANGED_EPTEXT);
-  return save;
+  if (num->s_num) mask |= EPG_CHANGED_EPSER_NUM;
+  if (num->s_cnt) mask |= EPG_CHANGED_EPSER_CNT;
+  if (num->e_num) mask |= EPG_CHANGED_EPNUM_NUM;
+  if (num->e_cnt) mask |= EPG_CHANGED_EPNUM_CNT;
+  if (num->p_num) mask |= EPG_CHANGED_EPPAR_NUM;
+  if (num->p_cnt) mask |= EPG_CHANGED_EPPAR_CNT;
+  if (num->text)  mask |= EPG_CHANGED_EPTEXT;
+  return epg_broadcast_set_epnum_mask(b, num, mask, changed);
 }
 
 int epg_broadcast_set_epnum_mask

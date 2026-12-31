@@ -29,6 +29,7 @@
 
 /* Include eit.c directly to call static _eit_process_event_one(). */
 #include "epggrab/module/eit.c"
+#include "api.h"
 
 extern tvh_mutex_t mtimer_lock;
 extern tvh_mutex_t gtimer_lock;
@@ -388,6 +389,161 @@ test_eit_locked_dvb_eid_change_auto_unlocks ( eit_module_t *mod )
   printf("[PASS] test_eit_locked_dvb_eid_change_auto_unlocks\n");
 }
 
+static void
+test_eit_locked_zero_eid_adopts_eid ( eit_module_t *mod )
+{
+  channel_t *ch = make_test_channel("eit_zero_eid");
+  mpegts_service_t svc;
+  eit_event_t ev;
+  uint8_t buf[12];
+  time_t start = ((gclk() / 60) * 60) + 3600;
+  time_t stop = start + 1800;
+  epg_broadcast_t *ebc;
+  int save = 0;
+
+  memset(&svc, 0, sizeof(svc));
+  svc.s_dvb_svcname = (char *)"TestSvc";
+  memset(&ev, 0, sizeof(ev));
+  ev.title = lang_str_create2("EIT Title", "ger");
+  ev.desc = lang_str_create2("EIT Desc", "ger");
+
+  ebc = create_broadcast(ch, (epggrab_module_t *)mod, start, stop, 0);
+  enrich_broadcast_sample(ebc);
+  CHECK(ebc->dvb_eid == 0);
+  CHECK(ebc->metadata_locked == 1);
+
+  encode_dvb_event_header(buf, 1001, start, (int)(stop - start), 0);
+  _eit_process_event_one((epggrab_module_t *)mod, 0x50, 0, &svc, ch, &ev,
+                         buf, sizeof(buf), 0, &save);
+
+  CHECK(ebc->metadata_locked == 1);
+  CHECK(ebc->dvb_eid == 1001);
+  CHECK(strcmp(epg_broadcast_get_title(ebc, "eng"), "Enriched Title") == 0);
+  CHECK(strcmp(epg_broadcast_get_description(ebc, "eng"), "Enriched Description") == 0);
+  CHECK(ebc->image && strcmp(ebc->image, "https://example.com/poster.jpg") == 0);
+  CHECK(ebc->credits != NULL);
+
+  lang_str_destroy(ev.title);
+  lang_str_destroy(ev.desc);
+  clear_channel_schedule(ch);
+  free(ch->ch_name);
+  free(ch);
+  printf("[PASS] test_eit_locked_zero_eid_adopts_eid\n");
+}
+
+static void
+test_check_metadata_lock_helper ( epggrab_module_t *mod )
+{
+  channel_t *ch = make_test_channel("check_lock");
+  time_t start = ((gclk() / 60) * 60) + 3600;
+  epg_broadcast_t *ebc;
+  epg_changes_t changes = 0;
+  int save = 0;
+
+  ebc = create_broadcast(ch, mod, start, start + 1800, 0);
+
+  CHECK(epg_broadcast_check_metadata_lock(ebc, 1001, &save) == 0);
+  CHECK(ebc->metadata_locked == 0);
+  CHECK(save == 0);
+
+  CHECK(epg_broadcast_set_metadata_locked(ebc, 1) == 1);
+  CHECK(epg_broadcast_check_metadata_lock(ebc, 1001, &save) == 1);
+  CHECK(ebc->metadata_locked == 1);
+
+  (void)epg_broadcast_set_dvb_eid(ebc, 1001, &changes);
+  CHECK(epg_broadcast_check_metadata_lock(ebc, 1001, &save) == 1);
+  CHECK(ebc->metadata_locked == 1);
+
+  CHECK(epg_broadcast_check_metadata_lock(ebc, 2002, &save) == 0);
+  CHECK(ebc->metadata_locked == 0);
+  CHECK(save == 1);
+
+  clear_channel_schedule(ch);
+  free(ch->ch_name);
+  free(ch);
+  printf("[PASS] test_check_metadata_lock_helper\n");
+}
+
+static void
+test_api_epg_load_dvb_eid_and_empty_lang ( epggrab_module_t *mod )
+{
+  channel_t *ch = make_test_channel("api_epg");
+  time_t start = ((gclk() / 60) * 60) + 3600;
+  epg_broadcast_t *b0, *b1;
+  access_t perm;
+  htsmsg_t *args, *resp, *entries, *entry, *events, *ev;
+  htsmsg_field_t *f;
+  const char *s;
+  int r;
+
+  b0 = create_broadcast(ch, mod, start, start + 1800, 0);
+  b1 = create_broadcast(ch, mod, start + 1800, start + 3600, 1001);
+
+  memset(&perm, 0, sizeof(perm));
+  perm.aa_rights = ACCESS_FULL;
+  perm.aa_lang = (char *)"ger";
+
+  tvh_mutex_unlock(&global_lock);
+
+  /* b0 (dvb_eid == 0): dvbEid omitted */
+  args = htsmsg_create_map();
+  htsmsg_add_u32(args, "eventId", b0->id);
+  resp = NULL;
+  r = api_exec(&perm, "epg/events/load", args, &resp);
+  CHECK(r == 0 && resp != NULL);
+  entries = htsmsg_get_list(resp, "entries");
+  CHECK(entries != NULL);
+  f = HTSMSG_FIRST(entries);
+  CHECK(f != NULL);
+  entry = htsmsg_field_get_map(f);
+  CHECK(entry != NULL);
+  CHECK(htsmsg_field_find(entry, "dvbEid") == NULL);
+  htsmsg_destroy(args);
+  htsmsg_destroy(resp);
+
+  /* b1 (dvb_eid == 1001): dvbEid present */
+  args = htsmsg_create_map();
+  htsmsg_add_u32(args, "eventId", b1->id);
+  resp = NULL;
+  r = api_exec(&perm, "epg/events/load", args, &resp);
+  CHECK(r == 0 && resp != NULL);
+  entries = htsmsg_get_list(resp, "entries");
+  CHECK(entries != NULL);
+  f = HTSMSG_FIRST(entries);
+  CHECK(f != NULL);
+  entry = htsmsg_field_get_map(f);
+  CHECK(entry != NULL);
+  CHECK(htsmsg_get_u32_or_default(entry, "dvbEid", 0) == 1001);
+  htsmsg_destroy(args);
+  htsmsg_destroy(resp);
+
+  /* Empty top-level lang falls back to perm->aa_lang ("ger") */
+  args = htsmsg_create_map();
+  htsmsg_add_str(args, "lang", "");
+  events = htsmsg_create_list();
+  ev = htsmsg_create_map();
+  htsmsg_add_u32(ev, "eventId", b0->id);
+  htsmsg_add_str(ev, "title", "Fallback Lang Title");
+  htsmsg_add_msg(events, NULL, ev);
+  htsmsg_add_msg(args, "events", events);
+  resp = NULL;
+  r = api_exec(&perm, "epg/events/enrich", args, &resp);
+  CHECK(r == 0 && resp != NULL);
+  htsmsg_destroy(args);
+  htsmsg_destroy(resp);
+
+  tvh_mutex_lock(&global_lock);
+
+  s = lang_str_get_only(b0->title, "ger");
+  CHECK(s != NULL && strcmp(s, "Fallback Lang Title") == 0);
+  CHECK(lang_str_get_only(b0->title, "und") == NULL);
+
+  clear_channel_schedule(ch);
+  free(ch->ch_name);
+  free(ch);
+  printf("[PASS] test_api_epg_load_dvb_eid_and_empty_lang\n");
+}
+
 int
 main ( void )
 {
@@ -409,6 +565,7 @@ main ( void )
   tvh_mutex_init(&tasklet_lock, NULL);
   tvh_mutex_init(&atomic_lock, NULL);
   __gdispatch_clock = time(NULL);
+  api_epg_init();
   tvh_mutex_lock(&global_lock);
 
   test_epnum_mask((epggrab_module_t *)&mod);
@@ -417,8 +574,11 @@ main ( void )
   test_eit_locked_preserves_metadata_and_updates_stop(&mod);
   test_eit_locked_running_status_pf(&mod);
   test_eit_locked_dvb_eid_change_auto_unlocks(&mod);
+  test_eit_locked_zero_eid_adopts_eid(&mod);
+  test_check_metadata_lock_helper((epggrab_module_t *)&mod);
+  test_api_epg_load_dvb_eid_and_empty_lang((epggrab_module_t *)&mod);
 
   tvh_mutex_unlock(&global_lock);
-  printf("All 6 epg_lock_unit_test cases passed.\n");
+  printf("All 9 epg_lock_unit_test cases passed.\n");
   return 0;
 }

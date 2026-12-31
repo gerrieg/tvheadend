@@ -747,13 +747,9 @@ static int _eit_process_event_one
    * Broadcast
    */
 
-  if (ebc->metadata_locked) {
-    if (ebc->dvb_eid && ebc->dvb_eid != eid) {
-      *save |= epg_broadcast_set_metadata_locked(ebc, 0);
-    } else {
-      *save |= epg_broadcast_set_dvb_eid(ebc, eid, &changes);
-      goto running;
-    }
+  if (epg_broadcast_check_metadata_lock(ebc, eid, save)) {
+    *save |= epg_broadcast_set_dvb_eid(ebc, eid, &changes);
+    goto running;
   }
 
   *save |= epg_broadcast_set_dvb_eid(ebc, eid, &changes);

@@ -233,14 +233,10 @@ _psip_eit_callback_channel
              eventid, start, stop, ebc);
     if (!ebc) goto next;
 
-    if (ebc->metadata_locked) {
-      if (ebc->dvb_eid && ebc->dvb_eid != eventid) {
-        save2 |= epg_broadcast_set_metadata_locked(ebc, 0);
-      } else {
-        save2 |= epg_broadcast_set_dvb_eid(ebc, eventid, &changes2);
-        save |= save2;
-        goto next;
-      }
+    if (epg_broadcast_check_metadata_lock(ebc, eventid, &save2)) {
+      save2 |= epg_broadcast_set_dvb_eid(ebc, eventid, &changes2);
+      save |= save2;
+      goto next;
     }
 
     save2 |= epg_broadcast_set_dvb_eid(ebc, eventid, &changes2);
