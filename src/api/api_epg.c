@@ -1016,7 +1016,9 @@ api_epg_enrich
   if ((f = htsmsg_field_find(args, "lang"))) {
     if (f->hmf_type != HMF_STR)
       return EINVAL;
-    req_lang = htsmsg_field_get_str(f);
+    str = htsmsg_field_get_str(f);
+    if (!strempty(str))
+      req_lang = str;
   }
 
   events = htsmsg_get_list(args, "events");

@@ -167,10 +167,23 @@ class TvheadendInstance:
             time.sleep(0.1)
         if not os.path.exists(sock_path):
             raise RuntimeError(f"XMLTV socket not found at {sock_path}")
+        log_offset = os.path.getsize(self.log_path) if os.path.exists(self.log_path) else 0
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
             s.sendall(xml.encode("utf-8"))
-        time.sleep(1.0)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(log_offset)
+                    if b"broadcasts tot=" in f.read():
+                        return
+            except OSError:
+                pass
+            time.sleep(0.05)
+        raise RuntimeError(
+            f"XMLTV import did not complete within timeout: {self.read_log()}"
+        )
 
     def setup_xmltv_channel(self, channel_id="test.de", name="Test ARD"):
         code, mods = self.request_json("GET", "/api/epggrab/module/list")
@@ -611,6 +624,66 @@ class EpgEnrichIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(g0["totalCount"], 1)
         self.assertEqual(g0["entries"][0]["title"], "Unlocked Update")
+
+    def test_enrich_default_lang(self):
+        self.tvh.start(noacl=True, default_config=True)
+        self.tvh.setup_xmltv_channel()
+
+        now = int(time.time())
+        start_ts = now + 3600
+        stop_ts = start_ts + 5400
+        self.tvh.push_programme(
+            "test.de", start_ts, stop_ts, "Original", "Desc", lang="de"
+        )
+
+        _, g0 = self.tvh.request_json("GET", "/api/epg/events/grid?metadataLocked=0")
+        self.assertEqual(g0["totalCount"], 1)
+        eid = g0["entries"][0]["eventId"]
+
+        # Top-level comma-separated lang with ev["lang"] omitted
+        code, res = self.tvh.request_json(
+            "POST",
+            "/api/epg/events/enrich",
+            {
+                "lang": "de,en",
+                "events": json.dumps([{"eventId": eid, "title": "Top Level DE"}]),
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res, {"updated": 1, "unchanged": 0, "notFound": 0})
+        _, load_ger = self.tvh.request_json(
+            "GET", f"/api/epg/events/load?eventId={eid}&lang=ger"
+        )
+        self.assertEqual(load_ger["entries"][0]["title"], "Top Level DE")
+
+        # Omitted ev["lang"] and omitted top-level lang fall back to "und"
+        code, res = self.tvh.request_json(
+            "POST",
+            "/api/epg/events/enrich",
+            {"events": json.dumps([{"eventId": eid, "summary": "Und Fallback"}])},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res, {"updated": 1, "unchanged": 0, "notFound": 0})
+        _, load_und = self.tvh.request_json(
+            "GET", f"/api/epg/events/load?eventId={eid}&lang=und"
+        )
+        self.assertEqual(load_und["entries"][0]["summary"], "Und Fallback")
+
+        # Empty top-level lang with ev["lang"] omitted is accepted cleanly
+        code, res = self.tvh.request_json(
+            "POST",
+            "/api/epg/events/enrich",
+            {
+                "lang": "",
+                "events": json.dumps([{"eventId": eid, "subtitle": "Empty Lang Sub"}]),
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res, {"updated": 1, "unchanged": 0, "notFound": 0})
+        _, load_sub = self.tvh.request_json(
+            "GET", f"/api/epg/events/load?eventId={eid}&lang=und"
+        )
+        self.assertEqual(load_sub["entries"][0]["subtitle"], "Empty Lang Sub")
 
 
 def main():
