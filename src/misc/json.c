@@ -32,7 +32,8 @@ static const char *json_parse_value(const char *s, void *parent,
 				    const char *name,
 				    const json_deserializer_t *jd,
 				    void *opaque,
-				    const char **failp, const char **failmsg);
+				    const char **failp, const char **failmsg,
+				    int depth);
 
 /**
  * Returns a newly allocated string
@@ -65,7 +66,8 @@ json_parse_string(const char *s, const char **endp,
       esc = 1;
       /* skip the escape */
       s++;
-      if (*s == 'u') s += 4;
+      if (*s == 0) continue;
+      if (*s == 'u') s += strnlen(s + 1, 4);
       // Note: we could detect the lack of support here!
     } else if(*s == '"') {
 
@@ -145,7 +147,8 @@ json_parse_string(const char *s, const char **endp,
  */
 static void *
 json_parse_map(const char *s, const char **endp, const json_deserializer_t *jd,
-               void *opaque, const char **failp, const char **failmsg)
+               void *opaque, const char **failp, const char **failmsg,
+               int depth)
 
 {
   char *name;
@@ -160,6 +163,12 @@ json_parse_map(const char *s, const char **endp, const json_deserializer_t *jd,
 
   s++;
 
+  if(depth > HTSMSG_MAX_DEPTH) {
+    *failmsg = "Nested too deeply";
+    *failp = s;
+    return NULL;
+  }
+
   r = jd->jd_create_map(opaque);
 
   while(*s > 0 && *s < 33)
@@ -170,13 +179,16 @@ json_parse_map(const char *s, const char **endp, const json_deserializer_t *jd,
     while(1) {
       name = json_parse_string(s, &s2, failp, failmsg);
       if(name == NOT_THIS_TYPE) {
+        jd->jd_destroy_obj(opaque, r);
         *failmsg = "Expected string";
         *failp = s;
         return NULL;
       }
 
-      if(name == NULL)
+      if(name == NULL) {
+        jd->jd_destroy_obj(opaque, r);
         return NULL;
+      }
 
       /* htsmsg_field_add() asserts on longer names */
       if(strlen(name) > 255) {
@@ -201,7 +213,8 @@ json_parse_map(const char *s, const char **endp, const json_deserializer_t *jd,
       }
       s++;
 
-      s2 = json_parse_value(s, r, name, jd, opaque, failp, failmsg);
+      s2 = json_parse_value(s, r, name, jd, opaque, failp, failmsg,
+                            depth + 1);
       free(name);
 
       if(s2 == NULL) {
@@ -238,7 +251,8 @@ json_parse_map(const char *s, const char **endp, const json_deserializer_t *jd,
  */
 static void *
 json_parse_list(const char *s, const char **endp, const json_deserializer_t *jd,
-                void *opaque, const char **failp, const char **failmsg)
+                void *opaque, const char **failp, const char **failmsg,
+                int depth)
 {
   const char *s2;
   void *r;
@@ -251,6 +265,12 @@ json_parse_list(const char *s, const char **endp, const json_deserializer_t *jd,
 
   s++;
 
+  if(depth > HTSMSG_MAX_DEPTH) {
+    *failmsg = "Nested too deeply";
+    *failp = s;
+    return NULL;
+  }
+
   r = jd->jd_create_list(opaque);
 
   while(*s > 0 && *s < 33)
@@ -260,7 +280,8 @@ json_parse_list(const char *s, const char **endp, const json_deserializer_t *jd,
 
     while(1) {
 
-      s2 = json_parse_value(s, r, NULL, jd, opaque, failp, failmsg);
+      s2 = json_parse_value(s, r, NULL, jd, opaque, failp, failmsg,
+                            depth + 1);
 
       if(s2 == NULL) {
         jd->jd_destroy_obj(opaque, r);
@@ -346,7 +367,7 @@ json_parse_integer(const char *s, int64_t *lp)
 static const char *
 json_parse_value(const char *s, void *parent, const char *name,
 		 const json_deserializer_t *jd, void *opaque,
-		 const char **failp, const char **failmsg)
+		 const char **failp, const char **failmsg, int depth)
 {
   const char *s2;
   char *str;
@@ -354,7 +375,7 @@ json_parse_value(const char *s, void *parent, const char *name,
   int64_t s64 = 0;
   void *c;
 
-  if((c = json_parse_map(s, &s2, jd, opaque, failp, failmsg)) == NULL)
+  if((c = json_parse_map(s, &s2, jd, opaque, failp, failmsg, depth)) == NULL)
     return NULL;
 
   if(c != NOT_THIS_TYPE) {
@@ -362,7 +383,7 @@ json_parse_value(const char *s, void *parent, const char *name,
     return s2;
   }
 
-  if((c = json_parse_list(s, &s2, jd, opaque, failp, failmsg)) == NULL)
+  if((c = json_parse_list(s, &s2, jd, opaque, failp, failmsg, depth)) == NULL)
     return NULL;
   
   if(c != NOT_THIS_TYPE) {
@@ -422,9 +443,9 @@ json_deserialize(const char *src, const json_deserializer_t *jd, void *opaque,
   const char *errmsg;
   const char *errp;
 
-  c = json_parse_map(src, &end, jd, opaque, &errp, &errmsg);
+  c = json_parse_map(src, &end, jd, opaque, &errp, &errmsg, 1);
   if(c == NOT_THIS_TYPE)
-    c = json_parse_list(src, &end, jd, opaque, &errp, &errmsg);
+    c = json_parse_list(src, &end, jd, opaque, &errp, &errmsg, 1);
 
   if(c == NOT_THIS_TYPE) {
     snprintf(errbuf, errlen, "Invalid JSON, expected '{' or '['");

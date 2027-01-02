@@ -257,13 +257,19 @@ rtsp_find_session(http_connection_t *hc, int stream)
 static void
 rtsp_session_timer_cb(void *aux)
 {
-  session_t *rs = aux;
+  session_t *rs;
 
-  tvhwarn(LS_SATIPS, "-/%s/%i: session closed (timeout)", rs->session, rs->stream);
   tvh_mutex_unlock(&global_lock);
   tvh_mutex_lock(&rtsp_lock);
-  rtsp_close_session(rs);
-  rtsp_free_session(rs);
+  /* the session may be closed or its timer armed again before the lock */
+  TAILQ_FOREACH(rs, &rtsp_sessions, link)
+    if (rs == aux)
+      break;
+  if (rs && rs->timer.mti_callback == NULL) {
+    tvhwarn(LS_SATIPS, "-/%s/%i: session closed (timeout)", rs->session, rs->stream);
+    rtsp_close_session(rs);
+    rtsp_free_session(rs);
+  }
   tvh_mutex_unlock(&rtsp_lock);
   tvh_mutex_lock(&global_lock);
 }
@@ -425,16 +431,16 @@ rtsp_slave_remove
 {
   slave_subscription_t *sub;
 
-  if (master == NULL)
-    return;
   LIST_FOREACH(sub, &rs->slaves, link)
     if (sub->service == slave)
       break;
   if (sub == NULL)
     return;
-  tvhdebug(LS_SATIPS, "%i/%s/%i: slave service %s unsubscribed",
-          rs->frontend, rs->session, rs->stream, slave->s_nicename);
-  master->s_unlink(master, slave);
+  if (master) {
+    tvhdebug(LS_SATIPS, "%i/%s/%i: slave service %s unsubscribed",
+            rs->frontend, rs->session, rs->stream, slave->s_nicename);
+    master->s_unlink(master, slave);
+  }
   if (sub->ths)
     subscription_unsubscribe(sub->ths, UNSUBSCRIBE_FINAL);
   if (sub->prch.prch_id)
@@ -446,11 +452,25 @@ rtsp_slave_remove
 /*
  *
  */
+static inline int
+rtsp_has_mux(session_t *rs)
+{
+  /* the raw service is unset when the mux is deleted */
+  return rs->mux && rs->subs && rs->subs->ths_raw_service;
+}
+
+/*
+ *
+ */
 static void
-rtsp_clean(session_t *rs, int clean_mux)
+rtsp_clean(session_t *rs)
 {
   slave_subscription_t *sub;
+  session_t *rs2;
+  mpegts_mux_t *mux = NULL;
 
+  if (rs->mux_created && (rs->subs == NULL || rtsp_has_mux(rs)))
+    mux = rs->mux;
   if (rs->rtp_handle) {
     satip_rtp_close(rs->rtp_handle);
     rs->rtp_handle = NULL;
@@ -464,12 +484,17 @@ rtsp_clean(session_t *rs, int clean_mux)
   }
   if (rs->prch.prch_id)
     profile_chain_close(&rs->prch);
-  if (clean_mux) {
-    if (rs->mux && rs->mux_created &&
-        (rtsp_muxcnf != MUXCNF_KEEP || LIST_EMPTY(&rs->mux->mm_services)))
-      rs->mux->mm_delete(rs->mux, 1);
-    rs->mux = NULL;
-    rs->mux_created = 0;
+  rs->mux = NULL;
+  rs->mux_created = 0;
+  if (mux) {
+    /* the last session which uses the created mux deletes it */
+    TAILQ_FOREACH(rs2, &rtsp_sessions, link)
+      if (rs2->mux == mux && rtsp_has_mux(rs2)) {
+        rs2->mux_created = 1;
+        return;
+      }
+    if (rtsp_muxcnf != MUXCNF_KEEP || LIST_EMPTY(&mux->mm_services))
+      mux->mm_delete(mux, 1);
   }
 }
 
@@ -707,7 +732,7 @@ rtsp_start
       }
       goto pids;
     }
-    rtsp_clean(rs, 1);
+    rtsp_clean(rs);
     rs->dmc_tuned = dmc;
     rs->mux = mux;
     rs->mux_created = created;
@@ -728,7 +753,7 @@ rtsp_start
       mpegts_pid_add(&rs->pids, 0, MPS_WEIGHT_RAW);
   } else {
 pids:
-    if (!rs->subs)
+    if (!rtsp_has_mux(rs))
       goto endclean;
     if (!rs->pids.all && rs->pids.count == 0)
       mpegts_pid_add(&rs->pids, 0, MPS_WEIGHT_RAW);
@@ -776,7 +801,7 @@ pids:
   return 0;
 
 endclean:
-  rtsp_clean(rs, 0);
+  rtsp_clean(rs);
   tvh_mutex_unlock(&global_lock);
   return res;
 }
@@ -1832,7 +1857,7 @@ rtsp_close_session(session_t *rs)
   rs->tcp_data = NULL;
   tvh_mutex_lock(&global_lock);
   mpegts_pid_reset(&rs->pids);
-  rtsp_clean(rs, 1);
+  rtsp_clean(rs);
   mtimer_disarm(&rs->timer);
   tvh_mutex_unlock(&global_lock);
 }

@@ -491,7 +491,10 @@ api_epg_grid
                 uint32_t count = 0;
                 HTSMSG_FOREACH(f3, z)
                   count++;
-                if (ARRAY_SIZE(eq.genre_static) > count)
+                if (eq.genre != eq.genre_static)
+                  free(eq.genre);
+                eq.genre_count = 0;
+                if (count > ARRAY_SIZE(eq.genre_static))
                   eq.genre = tvh_malloc(sizeof(eq.genre[0]) * count);
                 else
                   eq.genre = eq.genre_static;
@@ -502,6 +505,8 @@ api_epg_grid
               }
             } else {
               if (!htsmsg_field_get_s64(f2, &v)) {
+                if (eq.genre != eq.genre_static)
+                  free(eq.genre);
                 eq.genre_count = 1;
                 eq.genre = eq.genre_static;
                 eq.genre[0] = v;
